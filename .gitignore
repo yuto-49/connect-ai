@@ -1,0 +1,19 @@
+node_modules
+.env
+.DS_Store
+
+# Build artifacts
+client/dist
+server/dist
+
+# Prisma
+server/prisma/migrations
+
+# Uploads (dev media)
+server/uploads/*
+!server/uploads/.gitkeep
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
