@@ -7,9 +7,14 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
+    "test": "tsx --test src/**/*.test.ts",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
-    "prisma:seed": "prisma db seed"
+    "prisma:seed": "prisma db seed",
+    "workers:start": "tsx src/workers/index.ts",
+    "workers:setup-streams": "tsx src/workers/setup-streams.ts",
+    "workers:dlq-replay": "tsx src/workers/dlq-replay.ts",
+    "workers:reconcile-once": "tsx -e \"import('./src/workers/reconciliation.ts').then(m => m.runReconciliationCycle().then((count)=>{console.log({count});process.exit(0);}).catch((err)=>{console.error(err);process.exit(1);}));\""
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"
@@ -17,15 +22,18 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",
     "@prisma/client": "^6.2.1",
+    "@socket.io/redis-adapter": "^8.3.0",
     "bcrypt": "^5.1.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "fast-json-stable-stringify": "^2.1.0",
     "google-auth-library": "^9.15.1",
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
     "morgan": "^1.10.0",
     "multer": "^1.4.5-lts.1",
+    "prom-client": "^15.1.3",
     "redis": "^4.7.0",
     "socket.io": "^4.8.1",
     "zod": "^3.24.1"

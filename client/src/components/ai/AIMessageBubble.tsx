@@ -1,13 +1,21 @@
 import type { MessageType } from '../../types';
+import AgentLabel from './AgentLabel';
 
 type AIMessageBubbleProps = {
   body: string;
   type: MessageType;
+  agentRole?: 'context_analyzer' | 'planner' | null;
   createdAt?: string;
   typing?: boolean;
 };
 
-export default function AIMessageBubble({ body, type, createdAt, typing }: AIMessageBubbleProps) {
+export default function AIMessageBubble({
+  body,
+  type,
+  agentRole,
+  createdAt,
+  typing,
+}: AIMessageBubbleProps) {
   const isAI = type === 'ai';
 
   return (
@@ -17,7 +25,8 @@ export default function AIMessageBubble({ body, type, createdAt, typing }: AIMes
           isAI ? 'border border-slate-200 bg-white text-slate-800' : 'bg-brand-600 text-white'
         }`}
       >
-        <p className="whitespace-pre-wrap leading-6">{body}</p>
+        {isAI ? <AgentLabel agentRole={agentRole} /> : null}
+        <p className="whitespace-pre-wrap break-words leading-6">{body}</p>
 
         {typing ? (
           <div className="typing-dots mt-1 text-xs text-slate-400">

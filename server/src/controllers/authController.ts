@@ -4,6 +4,7 @@ import { OAuth2Client } from 'google-auth-library';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
 import { redisClient } from '../lib/redis.js';
+import { rk } from '../utils/redis-keys.js';
 import {
   signAccessToken,
   signRefreshToken,
@@ -74,7 +75,7 @@ async function createSession(userId: string, refreshToken: string): Promise<void
   });
 
   await redisClient
-    .set(`session:${refreshToken}`, userId, { EX: days * 24 * 60 * 60 })
+    .set(rk('session', refreshToken), userId, { EX: days * 24 * 60 * 60 })
     .catch(() => undefined);
 }
 
@@ -188,7 +189,7 @@ export async function refresh(req: Request, res: Response): Promise<void> {
     }
 
     await prisma.session.delete({ where: { refreshToken } });
-    await redisClient.del(`session:${refreshToken}`).catch(() => undefined);
+    await redisClient.del(rk('session', refreshToken)).catch(() => undefined);
 
     const tokens = await issueTokens({ id: payload.sub, email: payload.email });
     res.json(tokens);
@@ -202,7 +203,7 @@ export async function logout(req: AuthenticatedRequest, res: Response): Promise<
 
   if (refreshToken) {
     await prisma.session.deleteMany({ where: { refreshToken } });
-    await redisClient.del(`session:${refreshToken}`).catch(() => undefined);
+    await redisClient.del(rk('session', refreshToken)).catch(() => undefined);
   } else if (req.user?.id) {
     const sessions = await prisma.session.findMany({
       where: { userId: req.user.id },
@@ -211,7 +212,9 @@ export async function logout(req: AuthenticatedRequest, res: Response): Promise<
 
     await prisma.session.deleteMany({ where: { userId: req.user.id } });
     await Promise.all(
-      sessions.map((session) => redisClient.del(`session:${session.refreshToken}`).catch(() => undefined)),
+      sessions.map((session) =>
+        redisClient.del(rk('session', session.refreshToken)).catch(() => undefined),
+      ),
     );
   }
 

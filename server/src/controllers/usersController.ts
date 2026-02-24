@@ -412,6 +412,7 @@ export async function getNavigationMap(req: AuthenticatedRequest, res: Response)
             user: { select: { id: true, fullName: true } },
           },
         },
+        threadState: true,
       },
       take: 30,
       orderBy: { updatedAt: 'desc' },
@@ -481,6 +482,31 @@ export async function getNavigationMap(req: AuthenticatedRequest, res: Response)
       target: nodeId,
       relation: conversation.kind === ConversationKind.AI ? 'ai_thread' : 'dm_thread',
     });
+
+    if (
+      conversation.kind === ConversationKind.AI &&
+      conversation.threadState &&
+      (conversation.threadState.state === 'PLAN_DELIVERED' ||
+        conversation.threadState.state === 'PLAN_REVISION' ||
+        Boolean(conversation.threadState.planJson))
+    ) {
+      const planNodeId = `plan:${conversation.id}`;
+
+      nodes.push({
+        id: planNodeId,
+        type: 'plan',
+        label: `Plan: ${conversation.title ?? 'Career Assistant'}`,
+        route: `/ai-chat?threadId=${conversation.id}&view=plan`,
+        updatedAt: conversation.updatedAt,
+      });
+
+      edges.push({
+        id: `edge:${nodeId}->${planNodeId}`,
+        source: nodeId,
+        target: planNodeId,
+        relation: 'plan_output',
+      });
+    }
   }
 
   for (const post of posts) {

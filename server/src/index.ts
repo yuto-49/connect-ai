@@ -7,6 +7,7 @@ import dotenv from 'dotenv';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import { Server as SocketIOServer } from 'socket.io';
+import { createAdapter } from '@socket.io/redis-adapter';
 
 import authRoutes from './routes/auth.js';
 import postsRoutes from './routes/posts.js';
@@ -14,8 +15,9 @@ import usersRoutes from './routes/users.js';
 import messagesRoutes from './routes/messages.js';
 import aiRoutes from './routes/ai.js';
 import { prisma } from './lib/prisma.js';
-import { connectRedis, disconnectRedis } from './lib/redis.js';
+import { connectRedis, disconnectRedis, redisClient } from './lib/redis.js';
 import { initializeSocketService } from './services/socketService.js';
+import { metricsRegistry } from './metrics/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,6 +36,10 @@ const io = new SocketIOServer(server, {
     credentials: true,
   },
 });
+
+const socketPubClient = redisClient.duplicate();
+const socketSubClient = redisClient.duplicate();
+io.adapter(createAdapter(socketPubClient, socketSubClient));
 
 initializeSocketService(io);
 
@@ -73,6 +79,11 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'connectai-server' });
 });
 
+app.get('/metrics', async (_req, res) => {
+  res.set('Content-Type', metricsRegistry.contentType);
+  res.send(await metricsRegistry.metrics());
+});
+
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof Error) {
     res.status(400).json({ error: err.message });
@@ -87,6 +98,7 @@ const port = Number(process.env.SERVER_PORT ?? 3001);
 async function start() {
   await prisma.$connect();
   await connectRedis();
+  await Promise.all([socketPubClient.connect(), socketSubClient.connect()]);
 
   server.listen(port, () => {
     console.log(`ConnectAI server listening on http://localhost:${port}`);
@@ -106,6 +118,10 @@ async function shutdown(signal: string) {
   });
 
   await prisma.$disconnect();
+  await Promise.all([
+    socketPubClient.quit().catch(() => undefined),
+    socketSubClient.quit().catch(() => undefined),
+  ]);
   await disconnectRedis().catch(() => undefined);
 
   process.exit(0);

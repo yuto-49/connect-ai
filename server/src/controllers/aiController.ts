@@ -1,13 +1,19 @@
 import type { Request, Response } from 'express';
-import { ConversationKind, MessageType, Prisma } from '@prisma/client';
+import { ConversationKind, MessageType } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
+import { redisClient } from '../lib/redis.js';
+import { rk } from '../utils/redis-keys.js';
 import {
   authenticateSSEToken,
   verifyAccessToken,
   type AuthenticatedRequest,
 } from '../middleware/auth.js';
-import { streamCareerAssistantResponse } from '../services/aiService.js';
+import {
+  getOrCreateThreadAgentState,
+  handleAgenticChatStream,
+  revisePlanWithoutStreaming,
+} from '../services/agentOrchestrator.js';
 
 const createThreadSchema = z.object({
   title: z.string().min(1).max(180).optional(),
@@ -21,6 +27,41 @@ const streamBodySchema = z.object({
   message: z.string().min(1).max(8000),
   threadId: z.string().optional(),
 });
+
+const revisePlanSchema = z.object({
+  feedback: z.string().min(1).max(8000),
+});
+
+function streamLockKey(threadId: string): string {
+  return rk('ai', 'stream', 'active', threadId);
+}
+
+async function acquireThreadStreamLock(threadId: string): Promise<boolean> {
+  try {
+    const value = JSON.stringify({
+      startedAt: Date.now(),
+      serverId: process.env.HOSTNAME ?? `pid-${process.pid}`,
+    });
+
+    const response = await redisClient.set(streamLockKey(threadId), value, {
+      NX: true,
+      EX: 300,
+    });
+
+    return response === 'OK';
+  } catch (error) {
+    console.warn({ error, threadId }, 'Failed to acquire stream lock; allowing stream');
+    return true;
+  }
+}
+
+async function releaseThreadStreamLock(threadId: string): Promise<void> {
+  try {
+    await redisClient.del(streamLockKey(threadId));
+  } catch (error) {
+    console.warn({ error, threadId }, 'Failed to release stream lock');
+  }
+}
 
 async function ensureAiThreadMember(threadId: string, userId: string): Promise<boolean> {
   const participant = await prisma.conversationParticipant.findUnique({
@@ -78,6 +119,7 @@ export async function listAiThreads(req: AuthenticatedRequest, res: Response): P
         orderBy: { createdAt: 'desc' },
         take: 1,
       },
+      threadState: true,
     },
   });
 
@@ -86,6 +128,8 @@ export async function listAiThreads(req: AuthenticatedRequest, res: Response): P
       id: thread.id,
       title: thread.title ?? 'AI Thread',
       updatedAt: thread.updatedAt,
+      state: thread.threadState?.state ?? 'INIT',
+      hasPlan: Boolean(thread.threadState?.planJson),
       lastMessage: thread.messages[0] ?? null,
     })),
   });
@@ -113,6 +157,8 @@ export async function createAiThread(req: AuthenticatedRequest, res: Response): 
       },
     },
   });
+
+  await getOrCreateThreadAgentState(thread.id);
 
   res.status(201).json(thread);
 }
@@ -181,6 +227,57 @@ export async function postAiThreadMessage(req: AuthenticatedRequest, res: Respon
   res.status(201).json(message);
 }
 
+export async function getAiThreadState(req: AuthenticatedRequest, res: Response): Promise<void> {
+  if (!req.user) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const threadId = req.params.threadId;
+  const isMember = await ensureAiThreadMember(threadId, req.user.id);
+  if (!isMember) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+
+  const state = await getOrCreateThreadAgentState(threadId);
+  res.json(state);
+}
+
+export async function reviseAiThreadPlan(req: AuthenticatedRequest, res: Response): Promise<void> {
+  if (!req.user) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const threadId = req.params.threadId;
+  const isMember = await ensureAiThreadMember(threadId, req.user.id);
+  if (!isMember) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+
+  const parsed = revisePlanSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+
+  const result = await revisePlanWithoutStreaming({
+    threadId,
+    userId: req.user.id,
+    feedback: parsed.data.feedback,
+  });
+
+  const state = await getOrCreateThreadAgentState(threadId);
+
+  res.json({
+    user_message: result.user_message,
+    plan: result.plan,
+    state,
+  });
+}
+
 function initSSE(res: Response): void {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -193,99 +290,112 @@ function sendSSE(res: Response, event: string, payload: unknown): void {
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
-async function streamAiChatInternal(
-  req: Request,
-  res: Response,
-  user: { id: string; email: string },
-  inputMessage: string,
-  preferredThreadId?: string,
-): Promise<void> {
-  initSSE(res);
+async function streamThreadWithOrchestrator(params: {
+  threadId: string;
+  userId: string;
+  userEmail: string;
+  userMessage: string;
+  res: Response;
+}): Promise<void> {
+  initSSE(params.res);
 
-  const thread = preferredThreadId
-    ? await prisma.conversation.findFirst({
-        where: {
-          id: preferredThreadId,
-          kind: ConversationKind.AI,
-          participants: { some: { userId: user.id } },
-        },
-      })
-    : await getOrCreatePrimaryAIThread(user.id);
+  try {
+    await handleAgenticChatStream({
+      threadId: params.threadId,
+      userId: params.userId,
+      userEmail: params.userEmail,
+      userMessage: params.userMessage,
+      emit: (event, payload) => sendSSE(params.res, event, payload),
+    });
 
-  if (!thread) {
-    sendSSE(res, 'error', { message: 'AI thread not found' });
-    res.end();
+    params.res.end();
+  } finally {
+    await releaseThreadStreamLock(params.threadId);
+  }
+}
+
+export async function streamAiThreadPost(req: AuthenticatedRequest, res: Response): Promise<void> {
+  if (!req.user) {
+    res.status(401).json({ error: 'Unauthorized' });
     return;
   }
 
-  const userMessage = await prisma.message.create({
-    data: {
-      conversationId: thread.id,
-      senderUserId: user.id,
-      type: MessageType.user,
-      body: inputMessage,
-    },
-  });
+  const parsed = z
+    .object({ message: z.string().min(1).max(8000) })
+    .safeParse(req.body);
 
-  sendSSE(res, 'user_message', {
-    id: userMessage.id,
-    threadId: thread.id,
-    body: userMessage.body,
-  });
-
-  const contextLimit = Math.min(Number(process.env.AI_MAX_CONTEXT_MESSAGES ?? 20), 50);
-
-  const context = await prisma.message.findMany({
-    where: {
-      conversationId: thread.id,
-      deletedAt: null,
-    },
-    orderBy: { createdAt: 'desc' },
-    take: contextLimit,
-  });
-
-  const orderedContext = [...context].reverse().map((message) => ({
-    role: message.type === MessageType.ai ? 'assistant' : 'user',
-    content: message.body,
-  })) as Array<{ role: 'user' | 'assistant'; content: string }>;
-
-  try {
-    const result = await streamCareerAssistantResponse(orderedContext, (token) => {
-      sendSSE(res, 'token', { token });
-    });
-
-    const aiMessage = await prisma.message.create({
-      data: {
-        conversationId: thread.id,
-        type: MessageType.ai,
-        body: result.text,
-        metadataJson: {
-          provider: 'anthropic',
-          model: process.env.AI_MODEL ?? 'claude-sonnet-4-20250514',
-          usage: result.usage,
-        } as Prisma.InputJsonValue,
-      },
-    });
-
-    await prisma.conversation.update({
-      where: { id: thread.id },
-      data: { updatedAt: new Date() },
-    });
-
-    sendSSE(res, 'message_complete', {
-      threadId: thread.id,
-      id: aiMessage.id,
-      body: aiMessage.body,
-      usage: result.usage,
-    });
-
-    sendSSE(res, 'done', { ok: true });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown AI error';
-    sendSSE(res, 'error', { message });
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
   }
 
-  res.end();
+  const threadId = req.params.threadId;
+  const isMember = await ensureAiThreadMember(threadId, req.user.id);
+  if (!isMember) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+
+  const lockAcquired = await acquireThreadStreamLock(threadId);
+  if (!lockAcquired) {
+    res.status(409).json({ error: 'Stream already active for this thread.' });
+    return;
+  }
+
+  try {
+    await streamThreadWithOrchestrator({
+      threadId,
+      userId: req.user.id,
+      userEmail: req.user.email,
+      userMessage: parsed.data.message,
+      res,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown AI error';
+    sendSSE(res, 'ai_error', { message });
+    res.end();
+  }
+}
+
+export async function streamAiThreadFromBearerQuery(req: Request, res: Response): Promise<void> {
+  const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
+  const threadId = req.params.threadId;
+  const message = typeof req.query.message === 'string' ? req.query.message : '';
+
+  if (!queryToken) {
+    res.status(401).json({ error: 'Missing token' });
+    return;
+  }
+
+  if (!message.trim()) {
+    res.status(400).json({ error: 'message query is required' });
+    return;
+  }
+
+  try {
+    const payload = verifyAccessToken(queryToken);
+    const isMember = await ensureAiThreadMember(threadId, payload.sub);
+    if (!isMember) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+
+    const lockAcquired = await acquireThreadStreamLock(threadId);
+    if (!lockAcquired) {
+      res.status(409).json({ error: 'Stream already active for this thread.' });
+      return;
+    }
+
+    await streamThreadWithOrchestrator({
+      threadId,
+      userId: payload.sub,
+      userEmail: payload.email,
+      userMessage: message,
+      res,
+    });
+  } catch {
+    res.status(401).json({ error: 'Invalid token' });
+  }
 }
 
 export async function streamAiChatPost(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -300,7 +410,40 @@ export async function streamAiChatPost(req: AuthenticatedRequest, res: Response)
     return;
   }
 
-  await streamAiChatInternal(req, res, req.user, parsed.data.message, parsed.data.threadId);
+  const thread = parsed.data.threadId
+    ? await prisma.conversation.findFirst({
+        where: {
+          id: parsed.data.threadId,
+          kind: ConversationKind.AI,
+          participants: { some: { userId: req.user.id } },
+        },
+      })
+    : await getOrCreatePrimaryAIThread(req.user.id);
+
+  if (!thread) {
+    res.status(404).json({ error: 'AI thread not found' });
+    return;
+  }
+
+  const lockAcquired = await acquireThreadStreamLock(thread.id);
+  if (!lockAcquired) {
+    res.status(409).json({ error: 'Stream already active for this thread.' });
+    return;
+  }
+
+  try {
+    await streamThreadWithOrchestrator({
+      threadId: thread.id,
+      userId: req.user.id,
+      userEmail: req.user.email,
+      userMessage: parsed.data.message,
+      res,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown AI error';
+    sendSSE(res, 'ai_error', { message });
+    res.end();
+  }
 }
 
 export async function streamAiChatGet(req: Request, res: Response): Promise<void> {
@@ -318,7 +461,40 @@ export async function streamAiChatGet(req: Request, res: Response): Promise<void
     return;
   }
 
-  await streamAiChatInternal(req, res, user, message, threadId);
+  const thread = threadId
+    ? await prisma.conversation.findFirst({
+        where: {
+          id: threadId,
+          kind: ConversationKind.AI,
+          participants: { some: { userId: user.id } },
+        },
+      })
+    : await getOrCreatePrimaryAIThread(user.id);
+
+  if (!thread) {
+    res.status(404).json({ error: 'AI thread not found' });
+    return;
+  }
+
+  const lockAcquired = await acquireThreadStreamLock(thread.id);
+  if (!lockAcquired) {
+    res.status(409).json({ error: 'Stream already active for this thread.' });
+    return;
+  }
+
+  try {
+    await streamThreadWithOrchestrator({
+      threadId: thread.id,
+      userId: user.id,
+      userEmail: user.email,
+      userMessage: message,
+      res,
+    });
+  } catch (error) {
+    const errMessage = error instanceof Error ? error.message : 'Unknown AI error';
+    sendSSE(res, 'ai_error', { message: errMessage });
+    res.end();
+  }
 }
 
 export async function streamAiChatFromBearerQuery(req: Request, res: Response): Promise<void> {
@@ -331,14 +507,42 @@ export async function streamAiChatFromBearerQuery(req: Request, res: Response): 
     return;
   }
 
+  if (!message.trim()) {
+    res.status(400).json({ error: 'message query is required' });
+    return;
+  }
+
   try {
     const payload = verifyAccessToken(queryToken);
-    if (!message.trim()) {
-      res.status(400).json({ error: 'message query is required' });
+
+    const thread = threadId
+      ? await prisma.conversation.findFirst({
+          where: {
+            id: threadId,
+            kind: ConversationKind.AI,
+            participants: { some: { userId: payload.sub } },
+          },
+        })
+      : await getOrCreatePrimaryAIThread(payload.sub);
+
+    if (!thread) {
+      res.status(404).json({ error: 'AI thread not found' });
       return;
     }
 
-    await streamAiChatInternal(req, res, { id: payload.sub, email: payload.email }, message, threadId);
+    const lockAcquired = await acquireThreadStreamLock(thread.id);
+    if (!lockAcquired) {
+      res.status(409).json({ error: 'Stream already active for this thread.' });
+      return;
+    }
+
+    await streamThreadWithOrchestrator({
+      threadId: thread.id,
+      userId: payload.sub,
+      userEmail: payload.email,
+      userMessage: message,
+      res,
+    });
   } catch {
     res.status(401).json({ error: 'Invalid token' });
   }

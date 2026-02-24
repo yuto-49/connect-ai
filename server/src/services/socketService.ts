@@ -1,6 +1,7 @@
 import type { Server, Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import { redisClient } from '../lib/redis.js';
+import { rk } from '../utils/redis-keys.js';
 
 type TokenPayload = {
   sub: string;
@@ -11,7 +12,7 @@ let ioRef: Server | null = null;
 const localSocketsByUser = new Map<string, Set<string>>();
 
 function getPresenceKey(userId: string): string {
-  return `user:${userId}:online`;
+  return rk('presence', userId);
 }
 
 function extractSocketToken(socket: Socket): string | null {

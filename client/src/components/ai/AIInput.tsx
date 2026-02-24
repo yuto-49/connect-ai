@@ -1,11 +1,19 @@
 import { FormEvent, useState } from 'react';
+import PlanRevisionPrompt from './PlanRevisionPrompt';
 
 type AIInputProps = {
   onSend: (message: string) => Promise<void>;
   disabled?: boolean;
+  placeholder?: string;
+  revisionMode?: boolean;
 };
 
-export default function AIInput({ onSend, disabled }: AIInputProps) {
+export default function AIInput({
+  onSend,
+  disabled,
+  placeholder,
+  revisionMode = false,
+}: AIInputProps) {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
 
@@ -29,7 +37,7 @@ export default function AIInput({ onSend, disabled }: AIInputProps) {
         <input
           value={text}
           onChange={(event) => setText(event.target.value)}
-          placeholder="Ask ConnectAI assistant..."
+          placeholder={placeholder ?? 'Ask ConnectAI assistant...'}
           className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-brand-500 focus:outline-none"
         />
         <button
@@ -40,6 +48,7 @@ export default function AIInput({ onSend, disabled }: AIInputProps) {
           {sending ? '...' : 'Send'}
         </button>
       </div>
+      <PlanRevisionPrompt revisionMode={revisionMode} />
     </form>
   );
 }

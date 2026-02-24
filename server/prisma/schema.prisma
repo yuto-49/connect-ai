@@ -17,6 +17,11 @@ enum MessageType {
   ai
 }
 
+enum AgentRole {
+  context_analyzer
+  planner
+}
+
 enum ConnectionStatus {
   pending
   accepted
@@ -29,6 +34,27 @@ enum NotificationType {
   new_comment
   new_dm
   new_connection
+}
+
+enum PlanVisibility {
+  private
+  matches_only
+  public_preview
+}
+
+enum PlanMatchStatus {
+  suggested
+  dismissed
+  connected
+}
+
+enum PlanMatchAction {
+  shown
+  clicked
+  dismissed
+  connected
+  useful_yes
+  useful_no
 }
 
 model User {
@@ -58,6 +84,10 @@ model User {
   sentConnections          Connection[]              @relation("ConnectionRequester")
   receivedConnections      Connection[]              @relation("ConnectionReceiver")
   navLayouts               UserNavLayout[]
+  planProfiles             PlanProfile[]
+  sourceMatchCandidates    PlanMatchCandidate[]      @relation("PlanMatchSource")
+  targetMatchCandidates    PlanMatchCandidate[]      @relation("PlanMatchTarget")
+  planMatchFeedback        PlanMatchFeedback[]
 
   @@index([createdAt])
 }
@@ -147,6 +177,7 @@ model Conversation {
   creator      User                      @relation("ConversationCreator", fields: [createdBy], references: [id], onDelete: Cascade)
   participants ConversationParticipant[]
   messages     Message[]
+  threadState  ThreadAgentState?
 
   @@index([kind, updatedAt])
 }
@@ -170,6 +201,7 @@ model Message {
   conversationId String
   senderUserId   String?
   type           MessageType
+  agentRole      AgentRole?
   body           String
   metadataJson   Json?
   createdAt      DateTime     @default(now())
@@ -179,6 +211,23 @@ model Message {
   sender         User?        @relation("UserMessages", fields: [senderUserId], references: [id], onDelete: SetNull)
 
   @@index([conversationId, createdAt])
+}
+
+model ThreadAgentState {
+  threadId           String         @id
+  state              String         @default("INIT")
+  contextMap         Json           @default("{}")
+  planJson           Json?
+  contextTurns       Int            @default(0)
+  allowPlanMatching  Boolean        @default(false)
+  planVisibility     PlanVisibility @default(private)
+  matchRedactionJson Json?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+  conversation       Conversation   @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  planProfile        PlanProfile?
+
+  @@index([state, updatedAt])
 }
 
 model Notification {
@@ -207,4 +256,69 @@ model UserNavLayout {
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId])
+}
+
+model PlanProfile {
+  id                String           @id @default(uuid())
+  userId            String
+  threadId          String           @unique
+  intentCategory    String
+  timelineBucket    String
+  skillGapSet       Json
+  commitmentBucket  String
+  phaseOverlap      Json
+  locationWeight    Float?
+  planSummary       String
+  embeddingRef      String?
+  planHash          String
+  allowPlanMatching Boolean          @default(false)
+  planVisibility    PlanVisibility   @default(private)
+  featuresJson      Json?
+  redactionsJson    Json?
+  embeddingJson     Json?
+  embeddingModel    String?
+  lastProcessedAt   DateTime         @default(now())
+  processedAt       DateTime         @default(now())
+  user              User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  thread            ThreadAgentState @relation(fields: [threadId], references: [threadId], onDelete: Cascade)
+
+  @@unique([userId])
+  @@index([userId])
+  @@index([intentCategory, timelineBucket])
+}
+
+model PlanMatchCandidate {
+  id           String              @id @default(uuid())
+  sourceUserId String
+  targetUserId String
+  threadId     String
+  score        Float
+  reasonsJson  Json
+  status       PlanMatchStatus     @default(suggested)
+  dismissedAt  DateTime?
+  connectedAt  DateTime?
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+  sourceUser   User                @relation("PlanMatchSource", fields: [sourceUserId], references: [id], onDelete: Cascade)
+  targetUser   User                @relation("PlanMatchTarget", fields: [targetUserId], references: [id], onDelete: Cascade)
+  feedback     PlanMatchFeedback[]
+
+  @@unique([sourceUserId, targetUserId, threadId])
+  @@index([threadId, status])
+  @@index([targetUserId, status])
+}
+
+model PlanMatchFeedback {
+  id          String             @id @default(uuid())
+  candidateId String
+  userId      String
+  action      PlanMatchAction
+  rating      Int?
+  comment     String?
+  createdAt   DateTime           @default(now())
+  candidate   PlanMatchCandidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  user        User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([candidateId, createdAt])
+  @@index([userId, createdAt])
 }
